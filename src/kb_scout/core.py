@@ -32,7 +32,7 @@ except ImportError:  # pragma: no cover - POSIX has no msvcrt
 
 from .frontmatter import as_list, parse
 
-SKIP_DIRS = {"_meta", "_sources", ".git", "_raw", "__pycache__", "tools", "chapters", ".venv", ".pytest_cache"}
+SKIP_DIRS = {"_meta", "_sources", ".git", "_raw", "__pycache__", ".venv", ".pytest_cache"}
 MAX_LOGGED_QUERY = 2000
 INDEX_VERSION = "3"
 _ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -124,20 +124,7 @@ class KB:
             return
         for p in sorted(self.root.rglob("*.md")):
             rel = p.relative_to(self.root)
-            # Skip root-level files (README, AGENTS, etc.)
-            if len(rel.parts) < 2:
-                continue
-            # Skip INDEX.md and README.md files
-            if p.name in ("INDEX.md", "README.md"):
-                continue
-            # Skip SKIP_DIRS
-            if any(part in SKIP_DIRS for part in rel.parts[:-1]):
-                continue
-            # Skip books/*/chapters (raw text dumps)
-            if "books" in rel.parts and "chapters" in rel.parts:
-                continue
-            # Skip missions/ (agentics run records, not general knowledge)
-            if rel.parts[0] == "missions":
+            if p.name == "INDEX.md" or any(part in SKIP_DIRS for part in rel.parts[:-1]):
                 continue
             try:
                 resolved = p.resolve()
@@ -148,84 +135,31 @@ class KB:
             yield p
 
     @staticmethod
-    def _split_sections(raw: str) -> list[tuple[str, str]]:
-        """Split markdown into (heading, body) pairs by H2 headings."""
-        lines = raw.splitlines(keepends=True)
-        sections = []
-        current_heading = None
-        current_lines = []
-        for line in lines:
-            if line.startswith("## "):
-                if current_lines or current_heading is not None:
-                    sections.append((current_heading or "", "".join(current_lines).strip()))
-                current_heading = line[3:].strip()
-                current_lines = []
-            else:
-                current_lines.append(line)
-        if current_lines or current_heading is not None:
-            sections.append((current_heading or "", "".join(current_lines).strip()))
-        if not sections:
-            sections = [("", raw.strip())]
-        return sections
-
-    @staticmethod
-    def _doc(p: pathlib.Path, raw: str, root: pathlib.Path) -> list[dict]:
-        """Read a markdown file and return one document per H2 section."""
-        from .frontmatter import parse, as_list
+    def _doc(p: pathlib.Path, raw: str, root: pathlib.Path) -> dict:
+        fm, body = parse(raw)
         rel = p.relative_to(root)
-        size = p.stat().st_size
-        domain = rel.parts[0] if len(rel.parts) > 1 else ""
-        sections = KB._split_sections(raw)
-        docs = []
-        for i, (heading, body) in enumerate(sections):
-            if not body.strip() and not heading:
-                continue
-            fm, clean_body = parse(body)
-            if not fm and heading:
-                fm, clean_body = parse(heading + "\n\n" + body)
-            slug = re.sub(r"[^a-z0-9]+", "-", heading.lower()).strip("-") if heading else f"intro-{i}"
-            doc_id = f"{p.stem}--{slug}" if slug else f"{p.stem}--{i}"
-            title = heading if heading else p.stem
-            docs.append({
-                "id": doc_id,
-                "title": title,
-                "updated": fm.get("as_of") or fm.get("updated") or "",
-                "tags": [t.lower() for t in as_list(fm.get("tags"))],
-                "keywords": [k.lower() for k in as_list(fm.get("keywords"))],
-                "hosts": [h.lower() for h in as_list(fm.get("hosts"))],
-                "domain": domain,
-                "path": str(rel),
-                "size": size,
-                "body": clean_body,
-                "_section_index": i,
-            })
-        return docs if docs else [{
-            "id": p.stem,
-            "title": p.stem,
-            "updated": "",
-            "tags": [],
-            "keywords": [],
-            "hosts": [],
-            "domain": domain,
+        return {
+            "id": fm.get("id") or p.stem,
+            "title": fm.get("title") or p.stem,
+            "updated": fm.get("updated") or "",
+            "tags": [t.lower() for t in as_list(fm.get("tags"))],
+            "keywords": [k.lower() for k in as_list(fm.get("keywords"))],
+            "hosts": [h.lower() for h in as_list(fm.get("hosts"))],
+            "domain": rel.parts[0] if len(rel.parts) > 1 else "",
             "path": str(rel),
-            "size": size,
-            "body": raw.strip(),
-            "_section_index": 0,
-        }]
+            "size": p.stat().st_size,
+            "body": body,
+        }
 
     def load(self) -> list[dict]:
-        """Read every document (one per H2 section)."""
+        """Read every document (the slow path; `search` uses the index)."""
         docs = []
         for p in self._iter_paths():
             try:
                 raw = p.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            result = self._doc(p, raw, self.root)
-            if isinstance(result, list):
-                docs.extend(result)
-            else:
-                docs.append(result)
+            docs.append(self._doc(p, raw, self.root))
         return docs
 
     def _indexed_path(self, doc_id: str) -> pathlib.Path | None:
@@ -248,13 +182,9 @@ class KB:
         return None
 
     def _find(self, doc_id: str) -> pathlib.Path | None:
-        """Resolve a document id to a file inside the root.
-        Handles section IDs (file--slug) by extracting the file stem.
-        """
+        """Resolve a document id (frontmatter `id:` or relative path) to a file inside the root."""
         if not doc_id:
             return None
-        # Section ID: file--slug -> extract file stem
-        file_stem = doc_id.split("--")[0] if "--" in doc_id else doc_id
         candidate = (self.root / doc_id).resolve()
         if candidate.is_file() and candidate.suffix == ".md" and self._inside(candidate):
             return candidate
@@ -262,9 +192,9 @@ class KB:
         if indexed is not None:
             return indexed
         for p in self._iter_paths():
-            if p.stem == file_stem or p.stem == doc_id or p.name == f"{doc_id}.md":
+            if p.stem == doc_id or p.name == f"{doc_id}.md":
                 return p
-        # frontmatter id may differ from the filename: scan
+        # frontmatter id may differ from the filename: scan (ids are small, this is rare)
         for p in self._iter_paths():
             try:
                 fm, _ = parse(p.read_text(encoding="utf-8", errors="replace"))
@@ -289,19 +219,9 @@ class KB:
             raw = p.read_text(encoding="utf-8", errors="replace")
         except OSError:
             return None
-        docs = self._doc(p, raw, self.root)
-        if not isinstance(docs, list):
-            docs = [docs]
-        # Find the matching section
-        for d in docs:
-            if d["id"] == doc_id:
-                d["etag"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-                return d
-        # Fallback: return first section
-        if docs:
-            docs[0]["etag"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-            return docs[0]
-        return None
+        doc = self._doc(p, raw, self.root)
+        doc["etag"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        return doc
 
     @staticmethod
     def _atomic_write(path: pathlib.Path, text: str) -> None:
